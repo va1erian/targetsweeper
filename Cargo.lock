@@ -148,18 +148,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glow"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5e5ea60d70410161c8bf5da3fdfeaa1c72ed2c15f8bbb9d19fe3a4fad085f08"
-dependencies = [
- "js-sys",
- "slotmap",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -301,6 +289,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "raw-window-handle"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -369,15 +363,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "slotmap"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
-dependencies = [
- "version_check",
-]
-
-[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -401,33 +386,13 @@ dependencies = [
 
 [[package]]
 name = "targetsweeper"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "embed-resource",
  "windows",
  "xui-core",
- "xui-win32",
-]
-
-[[package]]
-name = "thiserror"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
-dependencies = [
- "thiserror-impl",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
+ "xui-d2d",
 ]
 
 [[package]]
@@ -474,12 +439,6 @@ name = "unicode-ident"
 version = "1.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
-
-[[package]]
-name = "version_check"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vswhom"
@@ -544,16 +503,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "web-sys"
-version = "0.3.106"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88261b9deccee56594c11a3460c462c41f58d148598fe70ad77070126a68aba4"
-dependencies = [
- "js-sys",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -758,34 +707,22 @@ dependencies = [
 [[package]]
 name = "xui-core"
 version = "0.1.0"
-source = "git+https://github.com/va1erian/xui?rev=98829bad1aab8aa225f744a3be61072cc670cf97#98829bad1aab8aa225f744a3be61072cc670cf97"
+source = "git+https://github.com/va1erian/xui?rev=bb875d90c3a01377a7d4ed7883a2d466daadd1d9#bb875d90c3a01377a7d4ed7883a2d466daadd1d9"
 dependencies = [
  "png",
+ "raw-window-handle",
  "zune-jpeg",
 ]
 
 [[package]]
-name = "xui-gpu"
+name = "xui-d2d"
 version = "0.1.0"
-source = "git+https://github.com/va1erian/xui?rev=98829bad1aab8aa225f744a3be61072cc670cf97#98829bad1aab8aa225f744a3be61072cc670cf97"
+source = "git+https://github.com/va1erian/xui?rev=bb875d90c3a01377a7d4ed7883a2d466daadd1d9#bb875d90c3a01377a7d4ed7883a2d466daadd1d9"
 dependencies = [
- "glow",
- "xui-core",
-]
-
-[[package]]
-name = "xui-win32"
-version = "0.1.0"
-source = "git+https://github.com/va1erian/xui?rev=98829bad1aab8aa225f744a3be61072cc670cf97#98829bad1aab8aa225f744a3be61072cc670cf97"
-dependencies = [
- "embed-resource",
- "glow",
- "thiserror",
+ "raw-window-handle",
  "windows",
- "windows-core",
  "windows-numerics",
  "xui-core",
- "xui-gpu",
 ]
 
 [[package]]

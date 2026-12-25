@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use xui_core::Dip;
 use xui_core::app::{App, Proxy, Ui};
-use xui_core::arrange::{LayoutExt, Mounted, column, row, spacer};
+use xui_core::arrange::{self, Handle, LayoutExt, button, column, row, spacer, status_bar};
 use xui_core::backend::Result;
 use xui_core::widget::{
     Button, Dialog, DialogAction, Fill, HasText, ListView, SortDirection, StatusBar,
 };
-use xui_core::{Dip, Insets, dip};
 
 use crate::delete::{self, DeleteReport};
 use crate::format;
@@ -64,12 +64,17 @@ pub enum Msg {
     /// A dialog was dismissed without an action.
     DialogClosed,
     /// A delete worker's progress report.
-    DeleteProgress { done: usize, total: usize },
+    DeleteProgress {
+        done: usize,
+        total: usize,
+        files: u64,
+        freed: u64,
+    },
     /// A delete run finished.
     DeleteDone(DeleteReport),
 }
 
-/// The application state. The mounted layout owns the widget tree; the app
+/// The application state. The window owns the widget tree; the app
 /// keeps handles only for the widgets it updates.
 pub struct Sweeper {
     scan: Rc<Button<Msg>>,
@@ -90,62 +95,65 @@ pub struct Sweeper {
     run: u64,
     proxy: Proxy<Msg>,
     state_text: String,
-    _mounted: Mounted<Msg>,
 }
 
 /// Builds the window's widgets and starts the first scan.
 pub fn build(ui: &Ui<Msg>) -> Result<Sweeper> {
     let proxy = ui.proxy();
 
-    let scan = Rc::new(Button::auto(ui, "Scan")?.on_click(|| Some(Msg::Scan)));
-    let select_all = Rc::new(Button::auto(ui, "Select all")?.on_click(|| Some(Msg::SelectAll)));
-    let select_none = Rc::new(Button::auto(ui, "Select none")?.on_click(|| Some(Msg::SelectNone)));
-    let delete =
-        Rc::new(Button::auto(ui, "Delete selected")?.on_click(|| Some(Msg::RequestDelete)));
-    ui.set_enabled(delete.id(), false);
+    let (scan, select_all, select_none, delete) =
+        (Handle::new(), Handle::new(), Handle::new(), Handle::new());
+    let (list, status) = (Handle::new(), Handle::new());
 
-    let list = Rc::new(
-        ListView::auto(
-            ui,
-            TargetModel::new(Rc::new(Vec::new()), Rc::new(Vec::new())),
-        )?
+    let toolbar = row()
+        .gap(8)
+        .child(button("Scan").on_click_with(|| Some(Msg::Scan)).bind(&scan))
+        .child(
+            button("Select all")
+                .on_click_with(|| Some(Msg::SelectAll))
+                .bind(&select_all),
+        )
+        .child(
+            button("Select none")
+                .on_click_with(|| Some(Msg::SelectNone))
+                .bind(&select_none),
+        )
+        .child(spacer())
+        .child(
+            button("Delete selected")
+                .on_click_with(|| Some(Msg::RequestDelete))
+                .bind(&delete),
+        )
+        .height(28);
+    let table = arrange::list()
         .column("Project", Dip(180.0))
         .column("Path", Fill)
         .column_right("Size", Dip(90.0))
         .column_right("Modified", Dip(140.0))
-        .multi_select(true)
-        .on_selection(|rows| Some(Msg::Selection(rows.to_vec())))
-        .on_sort(|column| Some(Msg::Sort(column))),
-    );
-    list.set_sort_indicator(COLUMN_SIZE, SortDirection::Descending);
-    let status = Rc::new(StatusBar::auto(
-        ui,
-        &["Starting scan…", "0 targets", "0 selected"],
-    )?);
-
-    let toolbar = row()
-        .spacing(dip(8.0))
-        .child(&scan)
-        .child(&select_all)
-        .child(&select_none)
-        .child(spacer())
-        .child(&delete)
-        .height(dip(28.0));
-    let root = column()
-        .margins(Insets::all(dip(10.0)))
-        .spacing(dip(8.0))
-        .child(toolbar)
-        .child(list.fill(1))
-        .child(status.fixed(dip(24.0)));
-    let mounted = ui.mount(root)?;
+        .then(|list: ListView<Msg>| {
+            list.set_sort_indicator(COLUMN_SIZE, SortDirection::Descending);
+            list.multi_select(true)
+                .on_selection(|rows| Some(Msg::Selection(rows.to_vec())))
+                .on_sort(|column| Some(Msg::Sort(column)))
+        })
+        .bind(&list);
+    let bar = status_bar(&["Starting scan…", "0 targets", "0 selected"]).bind(&status);
+    ui.root(
+        column()
+            .padding(10)
+            .gap(8)
+            .child(toolbar)
+            .child(table.fill(1))
+            .child(bar.height(24)),
+    )?;
 
     let mut app = Sweeper {
-        scan,
-        select_all,
-        select_none,
-        delete,
-        list,
-        status,
+        scan: scan.get(),
+        select_all: select_all.get(),
+        select_none: select_none.get(),
+        delete: delete.get(),
+        list: list.get(),
+        status: status.get(),
         dialog: None,
         rows: Rc::new(Vec::new()),
         order: Rc::new(Vec::new()),
@@ -157,7 +165,6 @@ pub fn build(ui: &Ui<Msg>) -> Result<Sweeper> {
         run: 0,
         proxy,
         state_text: "Starting scan…".into(),
-        _mounted: mounted,
     };
     app.begin_scan(ui);
     Ok(app)
@@ -239,11 +246,20 @@ impl Sweeper {
     /// Enables the buttons and the list for the current state.
     fn refresh_actions(&self, ui: &Ui<Msg>) {
         let idle = !self.scanning && !self.deleting;
-        ui.set_enabled(self.scan.id(), !self.deleting);
-        ui.set_enabled(self.select_all.id(), idle && !self.rows.is_empty());
-        ui.set_enabled(self.select_none.id(), idle && !self.selection.is_empty());
-        ui.set_enabled(self.delete.id(), idle && !self.selection.is_empty());
-        ui.set_enabled(self.list.id(), !self.deleting);
+        // Setting a button's state also drops its hover and press, so only do it
+        // on a change: a progress message must not swallow a click.
+        let set = |button: &Button<Msg>, enabled: bool| {
+            if button.is_enabled() != enabled {
+                button.set_enabled(enabled);
+            }
+        };
+        set(&self.scan, !self.deleting);
+        set(&self.select_all, idle && !self.rows.is_empty());
+        set(&self.select_none, idle && !self.selection.is_empty());
+        set(&self.delete, idle && !self.selection.is_empty());
+        if ui.is_enabled(self.list.id()) == self.deleting {
+            self.list.set_enabled(!self.deleting);
+        }
     }
 
     /// Opens the confirmation dialog for the current selection.
@@ -307,7 +323,7 @@ impl Sweeper {
             self.rows = Rc::new(remaining);
             self.selection.clear();
             self.reorder();
-            self.list.set_model(self.model());
+            self.list.refresh_model(self.model());
             self.list.set_selection(&[]);
         }
         self.state_text = if report.failures.is_empty() {
@@ -399,7 +415,7 @@ impl App for Sweeper {
                 // selected row point at a different directory.
                 self.selection =
                     remap_selection(&self.selection, &old_order, &self.order, &self.rows);
-                self.list.set_model(self.model());
+                self.list.refresh_model(self.model());
                 self.list.set_selection(&self.selection);
                 self.refresh_status();
             }
@@ -420,7 +436,7 @@ impl App for Sweeper {
                 self.reorder();
                 self.selection =
                     remap_selection(&self.selection, &old_order, &self.order, &self.rows);
-                self.list.set_model(self.model());
+                self.list.refresh_model(self.model());
                 self.list.set_selection(&self.selection);
                 self.scan.set_text("Rescan");
                 self.state_text = if cancelled {
@@ -480,8 +496,16 @@ impl App for Sweeper {
             Msg::RequestDelete => self.confirm_delete(ui),
             Msg::DeleteConfirmed => self.begin_delete(ui),
             Msg::DialogClosed => self.dialog = None,
-            Msg::DeleteProgress { done, total } => {
-                self.state_text = format!("Deleting {done}/{total}…");
+            Msg::DeleteProgress {
+                done,
+                total,
+                files,
+                freed,
+            } => {
+                self.state_text = format!(
+                    "Deleting {done}/{total} — {files} files, {} freed",
+                    format::human_size(freed)
+                );
                 self.refresh_status();
             }
             Msg::DeleteDone(report) => self.finish_delete(report, ui),
@@ -582,11 +606,16 @@ fn start_delete(proxy: Proxy<Msg>, paths: Vec<PathBuf>) {
         let total = paths.len();
         let mut report = DeleteReport::default();
         for (index, path) in paths.iter().enumerate() {
-            let _ = proxy.send(Msg::DeleteProgress {
-                done: index + 1,
-                total,
-            });
-            match delete::delete_target(path) {
+            let mut progress = |files: u64, freed: u64| {
+                let _ = proxy.send(Msg::DeleteProgress {
+                    done: index + 1,
+                    total,
+                    files,
+                    freed,
+                });
+            };
+            progress(0, 0);
+            match delete::delete_target(path, &mut progress) {
                 Ok(freed) => {
                     report.freed += freed;
                     report.removed.push(path.clone());

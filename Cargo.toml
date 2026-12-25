@@ -5,20 +5,16 @@ edition = "2024"
 description = "Find Cargo target directories on the fixed drives and delete them, with explicit confirmation"
 
 [dependencies]
-# Pinned to xui main (ListView/StatusBar arrange support from va1erian/xui#181
-# plus everything since).
-xui-core = { git = "https://github.com/va1erian/xui", rev = "85db16f74e8ad9ed50e264babeece3d9978bb8bf" }
-xui-win32 = { git = "https://github.com/va1erian/xui", rev = "85db16f74e8ad9ed50e264babeece3d9978bb8bf" }
+# Pinned to xui main. `xui-d2d` is its lightweight Windows backend.
+xui-core = { git = "https://github.com/va1erian/xui", rev = "bb875d90c3a01377a7d4ed7883a2d466daadd1d9" }
+xui-d2d = { git = "https://github.com/va1erian/xui", rev = "bb875d90c3a01377a7d4ed7883a2d466daadd1d9" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(windows)'.dependencies]
-# The same `windows` version xui-win32 uses.
+# The same `windows` version xui-d2d uses.
 windows = { version = "0.62", default-features = false, features = [
-    "Win32_Foundation",
     "Win32_Storage_FileSystem",
-    "Win32_System_LibraryLoader",
     "Win32_System_WindowsProgramming",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

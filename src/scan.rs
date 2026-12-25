@@ -9,11 +9,12 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use crate::format;
+use crate::pool::{self, Queue};
 
 /// Cargo's cache-directory signature, the first line of `target/CACHEDIR.TAG`.
 const CACHE_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
@@ -114,40 +115,86 @@ pub fn fixed_drives() -> Vec<PathBuf> {
     vec![PathBuf::from("/")]
 }
 
-/// Walks `roots` and returns every verified target directory. `found` is
-/// called for each verified target as soon as it is measured, so a caller can
-/// show results while the scan is still running; `progress` is called while
-/// walking, with the current directory, the number of directories visited and
-/// the number of targets found.
+/// Walks `roots` on several threads and returns every verified target
+/// directory. Both callbacks run on the calling thread, every
+/// [`PROGRESS_EVERY`]: `found` once for each target measured since, so a caller
+/// can show results while the scan is still running, then `progress` with a
+/// directory being walked, the number of directories visited and the number of
+/// targets found.
 pub fn scan(
     roots: &[PathBuf],
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Path, u64, usize),
     found: &mut dyn FnMut(&Target),
 ) -> ScanOutcome {
-    let mut walker = Walker {
+    let walker = Walker {
         cancel,
-        progress,
-        found,
-        out: ScanOutcome::default(),
-        last_report: Instant::now(),
+        dirs: AtomicU64::new(0),
+        errors: AtomicU64::new(0),
+        found: Mutex::new(Vec::new()),
+        current: Mutex::new(PathBuf::new()),
+        want_current: AtomicBool::new(true),
     };
-    for root in roots {
-        walker.walk(root);
-        if walker.cancelled() {
-            break;
-        }
+    let mut targets = Vec::new();
+    let mut deliver = |targets: &mut Vec<Target>| {
+        let fresh = std::mem::take(&mut *lock(&walker.found));
+        fresh.iter().for_each(&mut *found);
+        targets.extend(fresh);
+    };
+    pool::run(
+        pool::workers(),
+        roots.iter().cloned().map(Job::Walk).collect(),
+        |job, queue| walker.work(job, queue),
+        PROGRESS_EVERY,
+        &mut || {
+            deliver(&mut targets);
+            let current = lock(&walker.current).clone();
+            walker.want_current.store(true, Ordering::Relaxed);
+            progress(&current, walker.dirs.load(Ordering::Relaxed), targets.len());
+        },
+    );
+    deliver(&mut targets);
+    ScanOutcome {
+        targets,
+        dirs: walker.dirs.into_inner(),
+        errors: walker.errors.into_inner(),
+        cancelled: cancel.load(Ordering::Relaxed),
     }
-    walker.out.cancelled = walker.cancelled();
-    walker.out
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+enum Job {
+    /// Look for targets in a directory.
+    Walk(PathBuf),
+    /// Add the files of a directory to a target's numbers.
+    Measure(Arc<Measure>, PathBuf),
+}
+
+/// A verified target being measured.
+struct Measure {
+    path: PathBuf,
+    size: AtomicU64,
+    files: AtomicU64,
+    modified: Mutex<Option<SystemTime>>,
+    /// Directories not measured yet.
+    pending: AtomicUsize,
+    /// Whether a cancelled scan skipped some of them.
+    partial: AtomicBool,
+}
+
+/// One scan, shared by the workers.
 struct Walker<'a> {
     cancel: &'a AtomicBool,
-    progress: &'a mut dyn FnMut(&Path, u64, usize),
-    found: &'a mut dyn FnMut(&Target),
-    out: ScanOutcome,
-    last_report: Instant,
+    dirs: AtomicU64,
+    errors: AtomicU64,
+    /// The targets measured since they were last delivered.
+    found: Mutex<Vec<Target>>,
+    /// A recently visited directory, refreshed when `want_current` is set.
+    current: Mutex<PathBuf>,
+    want_current: AtomicBool,
 }
 
 impl Walker<'_> {
@@ -155,60 +202,101 @@ impl Walker<'_> {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    fn walk(&mut self, dir: &Path) {
+    fn work(&self, job: Job, queue: &Queue<Job>) {
+        match job {
+            Job::Walk(dir) => self.walk(&dir, queue),
+            Job::Measure(target, dir) => {
+                self.measure(&target, &dir, queue);
+                if target.pending.fetch_sub(1, Ordering::AcqRel) == 1
+                    && !target.partial.load(Ordering::Relaxed)
+                {
+                    lock(&self.found).push(target.finish());
+                }
+            }
+        }
+    }
+
+    fn walk(&self, dir: &Path, queue: &Queue<Job>) {
         if self.cancelled() {
             return;
         }
-        self.out.dirs += 1;
-        if self.last_report.elapsed() >= PROGRESS_EVERY {
-            self.last_report = Instant::now();
-            (self.progress)(dir, self.out.dirs, self.out.targets.len());
+        self.dirs.fetch_add(1, Ordering::Relaxed);
+        if self.want_current.load(Ordering::Relaxed)
+            && self.want_current.swap(false, Ordering::Relaxed)
+        {
+            *lock(&self.current) = dir.to_path_buf();
         }
 
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(_) => {
-                self.out.errors += 1;
-                return;
-            }
+        let Ok(entries) = fs::read_dir(dir) else {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+            return;
         };
         for entry in entries {
             if self.cancelled() {
                 return;
             }
-            let Ok(entry) = entry else {
-                self.out.errors += 1;
-                continue;
-            };
-            let name = entry.file_name();
-            // A name with an unpaired surrogate is not UTF-8; compare lossily
-            // and keep walking so its subtree is not silently skipped.
-            let name = name.to_string_lossy();
-            let lowered = name.to_ascii_lowercase();
-            if SKIP.contains(&lowered.as_str()) {
-                continue;
-            }
             // `DirEntry::metadata` does not traverse a symlink.
-            let Ok(metadata) = entry.metadata() else {
-                self.out.errors += 1;
+            let Ok((entry, metadata)) = entry.and_then(|entry| {
+                let metadata = entry.metadata()?;
+                Ok((entry, metadata))
+            }) else {
+                self.errors.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
             if is_reparse(&metadata) || !metadata.is_dir() {
                 continue;
             }
-            let child = entry.path();
-            if lowered == "target" && is_project_target(&child) {
-                // Report progress before the measurement, so a caller can
-                // flush anything pending before a walk that may be long.
-                (self.progress)(dir, self.out.dirs, self.out.targets.len());
-                let target = measure(&child);
-                (self.found)(&target);
-                self.out.targets.push(target);
-                // A verified target holds build artifacts, not projects.
+            // A name with an unpaired surrogate is not UTF-8; compare lossily
+            // and keep walking so its subtree is not silently skipped.
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if SKIP.iter().any(|skip| name.eq_ignore_ascii_case(skip)) {
                 continue;
             }
-            self.walk(&child);
+            let child = entry.path();
+            if name.eq_ignore_ascii_case("target") && is_project_target(&child) {
+                // A verified target holds build artifacts, not projects.
+                let target = Arc::new(Measure::new(child.clone()));
+                queue.push(Job::Measure(target, child));
+                continue;
+            }
+            queue.push(Job::Walk(child));
         }
+    }
+
+    /// Adds the files in `dir` to `target`, never descending into a reparse
+    /// point.
+    fn measure(&self, target: &Arc<Measure>, dir: &Path, queue: &Queue<Job>) {
+        if self.cancelled() {
+            target.partial.store(true, Ordering::Relaxed);
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let (mut size, mut files) = (0, 0);
+        let mut modified: Option<SystemTime> = None;
+        for entry in entries.flatten() {
+            // `DirEntry::metadata` does not traverse a symlink.
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if is_reparse(&metadata) {
+                continue;
+            }
+            modified = modified.max(metadata.modified().ok());
+            if metadata.is_dir() {
+                target.pending.fetch_add(1, Ordering::Relaxed);
+                queue.push(Job::Measure(Arc::clone(target), entry.path()));
+            } else {
+                size += metadata.len();
+                files += 1;
+            }
+        }
+        target.size.fetch_add(size, Ordering::Relaxed);
+        target.files.fetch_add(files, Ordering::Relaxed);
+        let mut newest = lock(&target.modified);
+        *newest = newest.max(modified);
     }
 }
 
@@ -322,54 +410,42 @@ pub(crate) fn is_directory(metadata: &fs::Metadata) -> bool {
     }
 }
 
-/// Sums the files under a verified target, never descending into a reparse
-/// point.
-fn measure(path: &Path) -> Target {
-    let mut size = 0u64;
-    let mut files = 0u64;
-    let mut modified: Option<SystemTime> = None;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            // `DirEntry::metadata` does not traverse a symlink.
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if is_reparse(&metadata) {
-                continue;
-            }
-            if let Ok(time) = metadata.modified() {
-                modified = Some(modified.map_or(time, |seen| seen.max(time)));
-            }
-            if metadata.is_dir() {
-                stack.push(entry.path());
-            } else {
-                size += metadata.len();
-                files += 1;
-            }
+impl Measure {
+    fn new(path: PathBuf) -> Measure {
+        Measure {
+            path,
+            size: AtomicU64::new(0),
+            files: AtomicU64::new(0),
+            modified: Mutex::new(None),
+            pending: AtomicUsize::new(1),
+            partial: AtomicBool::new(false),
         }
     }
-    let project = path
-        .parent()
-        .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Target {
-        project: Arc::from(project),
-        path_text: Arc::from(path.to_string_lossy().into_owned()),
-        path: Arc::from(path),
-        size,
-        files,
-        modified,
-        size_text: Arc::from(format::human_size(size)),
-        modified_text: Arc::from(
-            modified
-                .map(format::local_stamp)
-                .unwrap_or_else(|| "unknown".into()),
-        ),
+
+    /// The finished measurement as a list row.
+    fn finish(&self) -> Target {
+        let path = self.path.as_path();
+        let size = self.size.load(Ordering::Relaxed);
+        let modified = *lock(&self.modified);
+        let project = path
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Target {
+            project: Arc::from(project),
+            path_text: Arc::from(path.to_string_lossy().into_owned()),
+            path: Arc::from(path),
+            size,
+            files: self.files.load(Ordering::Relaxed),
+            modified,
+            size_text: Arc::from(format::human_size(size)),
+            modified_text: Arc::from(
+                modified
+                    .map(format::local_stamp)
+                    .unwrap_or_else(|| "unknown".into()),
+            ),
+        }
     }
 }
 
@@ -497,5 +573,32 @@ pub(crate) mod tests {
             "no Cargo.toml"
         );
         assert!(verify_target(Path::new("target")).is_err(), "not absolute");
+    }
+
+    /// Times a scan of `TARGETSWEEPER_BENCH_DIR` (which it only reads):
+    /// `cargo test --release bench_scan -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark, not a check"]
+    fn bench_scan() {
+        let Some(root) = std::env::var_os("TARGETSWEEPER_BENCH_DIR") else {
+            println!("set TARGETSWEEPER_BENCH_DIR to the directory to scan");
+            return;
+        };
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let outcome = scan(
+            &[PathBuf::from(root)],
+            &cancel,
+            &mut |_, _, _| {},
+            &mut |_| {},
+        );
+        println!(
+            "scanned {} directories, {} targets, {} files, {} bytes in {:?}",
+            outcome.dirs,
+            outcome.targets.len(),
+            outcome.targets.iter().map(|t| t.files).sum::<u64>(),
+            outcome.targets.iter().map(|t| t.size).sum::<u64>(),
+            started.elapsed()
+        );
     }
 }
