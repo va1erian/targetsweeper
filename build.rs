@@ -1,5 +1,5 @@
 //! Embeds `app.rc` (the application icon) into the executable. No manifest is
-//! embedded: `Win32Backend` sets per-monitor-v2 DPI itself.
+//! embedded: `D2dBackend` sets per-monitor-v2 DPI itself.
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
